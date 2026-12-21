@@ -25,12 +25,12 @@ is still sending readings, built 21 Dec 2026.
   unreliable). The `schedule` trigger is only a backup that runs if no run happened in the last 150 min.
   A manual "Run workflow" starts a new chain and the older chain stops itself.
 - Keep the repo public: the waiting job runs ~24 h a day, free only for public repos.
-- Ankit's local copy: C:\Users\AnkitGANGWAR\Downloads\UBY\Total Station Data (`run_ats_status.bat`
+- Ankit's local copy: C:\Users\AnkitGANGWAR\Downloads\Claude Code\UBY\Total Station Data (`run_ats_status.bat`
   checks every 30 min on his PC; key from `topo_config.ini`, which must never be committed).
 
 ## Ankit's preferences for this work
 - Short, simple dashboards; evidence shown graphically, few words.
-- Keep original filenames when editing; backups go to C:\Users\AnkitGANGWAR\Downloads\Claude Backup.
+- Keep original filenames when editing; backups go to C:\Users\AnkitGANGWAR\Downloads\Claude Code\Claude Backup.
 - Always work in the split projects (SP7-SP10A), never the old SRL-D project (855440f9-...).
 - SPT1-3015 control prisms MONCNT06, 13, 14 and 19 are sometimes blocked by passing trains.
 
