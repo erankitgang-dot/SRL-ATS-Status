@@ -24,6 +24,8 @@ is still sending readings, built 21 Dec 2026.
   Each run's `next` job waits for the next slot and dispatches the next run (GitHub's own schedule was
   unreliable). The `schedule` trigger is only a backup that runs if no run happened in the last 150 min.
   A manual "Run workflow" starts a new chain and the older chain stops itself.
+- Ankit's Claude Code clone of this repo: C:\Users\AnkitGANGWAR\Downloads\Claude Code\UBY\SRLD ATS Status
+  (opened with Downloads\Claude Code\open_in_claude_code.bat).
 - Keep the repo public: the waiting job runs ~24 h a day, free only for public repos.
 - Ankit's local copy: C:\Users\AnkitGANGWAR\Downloads\Claude Code\UBY\Total Station Data (`run_ats_status.bat`
   checks every 30 min on his PC; key from `topo_config.ini`, which must never be committed).
