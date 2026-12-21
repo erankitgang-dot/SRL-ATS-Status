@@ -40,7 +40,7 @@ import topo_export as te   # same folder: API client, config, project list
 # ----------------------------------------------------------------- settings
 LATE_AFTER_H = 2      # amber after this many hours without a reading
 DOWN_AFTER_H = 6      # red after this many hours
-LOOKBACK_WEEKS = 4    # how far back to search for a last reading when the last 24 h are empty
+LOOKBACK_WEEKS = 4    # how far back to search for a last reading when the last 7 days are empty
 CYCLE_GAP_MIN = 90    # prisms within this many minutes of the last reading count as "last cycle"
 
 HERE = te.HERE
@@ -106,10 +106,12 @@ def collect_times(payload):
 def check_station(client, st, now_utc):
     """Return a result dict for one toponode."""
     res = {"ws": st["ws"], "name": st["name"], "id": st["id"], "last": None,
-           "hours": [0] * 24, "prisms_last": 0, "refs_last": 0, "prisms_24h": 0,
-           "refs_24h": 0, "prisms_def": len(st.get("prisms") or []), "error": ""}
+           "hours": [0] * 24, "prisms_last": 0, "refs_last": 0, "refs_total": 0,
+           "refs_missing": [], "error": ""}
     try:
-        payload = client.readings(st["wsid"], st["id"], now_utc - timedelta(hours=24), now_utc)
+        # one call for the last 7 days (the API maximum): gives the full list of
+        # references this ATS measures, the last reading and the 24 h strip
+        payload = client.readings(st["wsid"], st["id"], now_utc - te.MAX_WINDOW, now_utc)
         per, times = collect_times(payload)
         now_mel = now_utc.astimezone(te.MEL).replace(tzinfo=None)
         for d in times:
@@ -121,12 +123,15 @@ def check_station(client, st, now_utc):
             res["last"] = last
             cyc = [v for v in per.values() if (last - v[0]) <= timedelta(minutes=CYCLE_GAP_MIN)]
             res["prisms_last"] = len(cyc)
-            res["refs_last"] = sum(1 for v in cyc if v[1] == "reference")
-            res["prisms_24h"] = len(per)
-            res["refs_24h"] = sum(1 for v in per.values() if v[1] == "reference")
+            refs = {n for n, v in per.items() if v[1] == "reference"}
+            in_cycle = {n for n, v in per.items()
+                        if n in refs and (last - v[0]) <= timedelta(minutes=CYCLE_GAP_MIN)}
+            res["refs_total"] = len(refs)
+            res["refs_last"] = len(in_cycle)
+            res["refs_missing"] = sorted(refs - in_cycle)
             return res
-        # nothing in 24 h: step back week by week to find the last reading
-        end = now_utc - timedelta(hours=24)
+        # nothing in 7 days: step back week by week to find the last reading
+        end = now_utc - te.MAX_WINDOW
         for _ in range(LOOKBACK_WEEKS):
             start = end - te.MAX_WINDOW
             per, _t = collect_times(client.readings(st["wsid"], st["id"], start, end))
@@ -190,12 +195,19 @@ def build_html(results, feeds, now_mel, refresh_min):
         st = r["status"]
         last = r["last"].strftime("%a %d %b %H:%M") if r["last"] else "-"
         prisms = f'{r["prisms_last"]}' if r["last"] and r["prisms_last"] else "-"
-        refs = f'{r["refs_last"]}/{r["refs_24h"]}' if r["refs_24h"] else "-"
+        if r["refs_total"]:
+            ok = r["refs_last"] == r["refs_total"]
+            refs = (f'<b style="color:{COLORS["OK"] if ok else COLORS["DOWN"]}">{r["refs_last"]}</b>'
+                    f' of {r["refs_total"]}')
+            if r["refs_missing"] and r["last"]:
+                refs += f'<div class="miss">missed: {esc(", ".join(r["refs_missing"]))}</div>'
+        else:
+            refs = "-"
         err = f'<div class="err">{esc(r["error"])}</div>' if r["error"] else ""
         return (f'<tr><td><span class="pill" style="background:{COLORS[st]}">{LABEL[st]}</span></td>'
                 f'<td class="nm">{esc(r["name"])}{err}</td><td>{esc(r["ws"])}</td>'
                 f'<td>{last}</td><td class="age">{age_text(r, now_mel)}</td>'
-                f'<td>{strip(r["hours"])}</td><td class="n">{prisms}</td><td class="n">{refs}</td></tr>')
+                f'<td>{strip(r["hours"])}</td><td class="n">{prisms}</td><td class="refs">{refs}</td></tr>')
 
     tiles = "".join(
         f'<div class="tile" style="border-top:5px solid {COLORS[k]}"><b>{counts[k]}</b>'
@@ -205,7 +217,7 @@ def build_html(results, feeds, now_mel, refresh_min):
 
     head = ("<tr><th>Status</th><th>ATS</th><th>Project</th><th>Last reading (Melb)</th>"
             "<th>Age</th><th>Readings per hour, last 24 h &rarr; now</th>"
-            "<th>Prisms last cycle</th><th>Refs last cycle / 24 h</th></tr>")
+            "<th>Prisms last cycle</th><th>References in last cycle</th></tr>")
     feed_html = ""
     if feeds:
         feed_html = ("<h2>FTP feeds</h2><table>" + head + "".join(row(r) for r in feeds) + "</table>")
@@ -225,6 +237,7 @@ td.nm{{font-weight:600}} td.n{{text-align:center}} td.age{{font-variant-numeric:
 .pill{{color:#fff;border-radius:10px;padding:2px 10px;font-size:12px;font-weight:600}}
 .strip{{display:flex;gap:2px}} .strip i{{display:block;width:9px;height:18px;border-radius:2px}}
 .err{{color:#d64545;font-weight:400;font-size:11px;white-space:normal}}
+td.refs{{white-space:normal;min-width:120px}} .miss{{color:#d64545;font-size:11px;margin-top:2px}}
 table{{display:block;overflow-x:auto}} .tiles{{flex-wrap:wrap}}
 .foot{{color:#9ca3af;font-size:12px;margin-top:14px}}
 </style></head><body>
@@ -233,7 +246,7 @@ table{{display:block;overflow-x:auto}} .tiles{{flex-wrap:wrap}}
 <div class="tiles">{tiles}</div>
 <table>{head}{"".join(row(r) for r in results)}</table>
 {feed_html}
-<div class="foot">Source: TopoEverywhere API (SP7, SP7A, SP8, SP9, SP10, SP10A). Decommissioned and disabled toponodes are left out.{" Page reloads every " + str(refresh_min) + " min." if refresh_min else ""}</div>
+<div class="foot">References: all reference prisms the ATS measured in the last 7 days; the number in colour is how many came in on its latest round. Source: TopoEverywhere API (SP7, SP7A, SP8, SP9, SP10, SP10A). Decommissioned and disabled toponodes are left out.{" Page reloads every " + str(refresh_min) + " min." if refresh_min else ""}</div>
 </body></html>"""
 
 
@@ -277,16 +290,25 @@ def run_once(client, worksites, names, show_feeds, refresh_min):
     with open(OUT_HTML, "w", encoding="utf-8") as f:
         f.write(build_html(ats, feeds, now_mel, refresh_min))
 
+    header = ["Checked (Melbourne)", "Project", "ATS", "Status", "Last reading",
+              "Prisms last cycle", "Refs last cycle", "Refs total (7 days)", "Refs missed"]
+    if os.path.isfile(HISTORY_CSV):   # older file with fewer columns: bring its header up to date
+        with open(HISTORY_CSV, newline="", encoding="utf-8") as f:
+            old = list(csv.reader(f))
+        if old and old[0] != header:
+            with open(HISTORY_CSV, "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerows([header] + old[1:])
     new = not os.path.isfile(HISTORY_CSV)
     with open(HISTORY_CSV, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if new:
             w.writerow(["Checked (Melbourne)", "Project", "ATS", "Status", "Last reading",
-                        "Prisms last cycle", "Refs last cycle"])
+                        "Prisms last cycle", "Refs last cycle", "Refs total (7 days)", "Refs missed"])
         for r in results:
             w.writerow([f"{now_mel:%Y-%m-%d %H:%M}", r["ws"], r["name"], r["status"],
                         f"{r['last']:%Y-%m-%d %H:%M}" if r["last"] else "",
-                        r["prisms_last"], r["refs_last"]])
+                        r["prisms_last"], r["refs_last"], r["refs_total"],
+                        " ".join(r["refs_missing"])])
     bad = [r["name"] for r in ats if r["status"] != "OK"]
     log(f"Dashboard written: {OUT_HTML}  ({len(ats) - len(bad)}/{len(ats)} ATS working"
         + (f"; check {', '.join(bad)}" if bad else "") + ")")
