@@ -42,6 +42,7 @@ LATE_AFTER_H = 2      # amber after this many hours without a reading
 DOWN_AFTER_H = 6      # red after this many hours
 LOOKBACK_WEEKS = 4    # how far back to search for a last reading when the last 7 days are empty
 CYCLE_GAP_MIN = 90    # prisms within this many minutes of the last reading count as "last cycle"
+OVERDUE_MIN = 150     # page warns when the workflow has not run for this long (it runs every 2 h)
 
 HERE = te.HERE
 OUT_HTML = os.path.join(HERE, "ATS_Status_Dashboard.html")
@@ -175,7 +176,7 @@ COLORS = {"OK": "#1f9d55", "LATE": "#e3a008", "DOWN": "#d64545", "ERROR": "#6b72
 LABEL = {"OK": "Working", "LATE": "Late", "DOWN": "Not working", "ERROR": "Check failed"}
 
 
-def build_html(results, feeds, now_mel, refresh_min):
+def build_html(results, feeds, now_utc, now_mel, refresh_min):
     esc = html.escape
     counts = {k: sum(1 for r in results if r["status"] == k) for k in COLORS}
     order = {"DOWN": 0, "ERROR": 1, "LATE": 2, "OK": 3}
@@ -239,14 +240,27 @@ td.nm{{font-weight:600}} td.n{{text-align:center}} td.age{{font-variant-numeric:
 .err{{color:#d64545;font-weight:400;font-size:11px;white-space:normal}}
 td.refs{{white-space:normal;min-width:120px}} .miss{{color:#d64545;font-size:11px;margin-top:2px}}
 table{{display:block;overflow-x:auto}} .tiles{{flex-wrap:wrap}}
+.run{{font-size:14px;margin:8px 0 4px}} .run.late{{color:#d64545;font-weight:600}}
 .foot{{color:#9ca3af;font-size:12px;margin-top:14px}}
 </style></head><body>
 <h1>SRL ATS status</h1>
-<div class="sub">Checked {now_mel:%a %d %b %Y %H:%M} (Melbourne) &middot; Working = reading in last {LATE_AFTER_H} h &middot; Late = {LATE_AFTER_H}&ndash;{DOWN_AFTER_H} h &middot; Not working = over {DOWN_AFTER_H} h</div>
+<div class="run" id="run">Workflow last run: <b>{now_mel:%a %d %b %Y %H:%M}</b> (Melbourne)<span id="ago"></span></div>
+<div class="sub">Working = reading in last {LATE_AFTER_H} h &middot; Late = {LATE_AFTER_H}&ndash;{DOWN_AFTER_H} h &middot; Not working = over {DOWN_AFTER_H} h</div>
 <div class="tiles">{tiles}</div>
 <table>{head}{"".join(row(r) for r in results)}</table>
 {feed_html}
 <div class="foot">References: all reference prisms the ATS measured in the last 7 days; the number in colour is how many came in on its latest round. Source: TopoEverywhere API (SP7, SP7A, SP8, SP9, SP10, SP10A). Decommissioned and disabled toponodes are left out.{" Page reloads every " + str(refresh_min) + " min." if refresh_min else ""}</div>
+<script>
+// age of the last run, worked out in the browser so it stays right if the workflow stops
+function ago(){{
+  var m = Math.max(0, Math.floor((Date.now() - {int(now_utc.timestamp() * 1000)}) / 60000));
+  var h = Math.floor(m / 60), late = m > {OVERDUE_MIN};
+  var t = m < 60 ? m + " min" : h < 48 ? h + " h " + (m % 60) + " min" : Math.floor(h / 24) + " days";
+  document.getElementById("ago").textContent = " \u00b7 " + t + " ago" + (late ? " \u00b7 overdue, statuses below may be out of date" : "");
+  document.getElementById("run").className = late ? "run late" : "run";
+}}
+ago(); setInterval(ago, 30000);
+</script>
 </body></html>"""
 
 
@@ -288,7 +302,7 @@ def run_once(client, worksites, names, show_feeds, refresh_min):
     ats = [r for r in results if not is_feed(r["name"])]
     feeds = [r for r in results if is_feed(r["name"])]
     with open(OUT_HTML, "w", encoding="utf-8") as f:
-        f.write(build_html(ats, feeds, now_mel, refresh_min))
+        f.write(build_html(ats, feeds, now_utc, now_mel, refresh_min))
 
     header = ["Checked (Melbourne)", "Project", "ATS", "Status", "Last reading",
               "Prisms last cycle", "Refs last cycle", "Refs total (7 days)", "Refs missed"]
