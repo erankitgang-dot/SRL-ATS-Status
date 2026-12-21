@@ -1,6 +1,6 @@
 # SRL ATS status
 
-Checks every SRL automated total station (SP7, SP7A, SP8, SP9, SP10, SP10A) every 30 minutes
+Checks every SRL automated total station (SP7, SP7A, SP8, SP9, SP10, SP10A) every 2 hours
 through the TopoEverywhere API and publishes a status page with GitHub Pages.
 
 - Working: last reading under 2 h ago

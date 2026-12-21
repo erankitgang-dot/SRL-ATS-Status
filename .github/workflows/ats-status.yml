@@ -2,7 +2,7 @@ name: SRL ATS status
 
 on:
   schedule:
-    - cron: "*/30 * * * *"   # every 30 minutes (GitHub may start it a few minutes late)
+    - cron: "7 */2 * * *"   # every 2 hours (GitHub may start it a few minutes late)
   workflow_dispatch:          # "Run workflow" button for a check on demand
 
 permissions:
@@ -33,7 +33,7 @@ jobs:
       - name: Check every ATS
         env:
           UBY_API_KEY: ${{ secrets.UBY_API_KEY }}
-        run: python ats_status.py --no-open --refresh 10
+        run: python ats_status.py --no-open --refresh 30
 
       - name: Keep the history file
         run: |
