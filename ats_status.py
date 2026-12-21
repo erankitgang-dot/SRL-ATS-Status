@@ -303,7 +303,14 @@ def main():
     a = ap.parse_args()
 
     cfg = te.load_config()
-    key = os.environ.get("UBY_API_KEY") or cfg.get("key")
+    key = os.environ.get("UBY_API_KEY") or cfg.get("key") or ""
+    # tolerate a pasted "key = ...", quotes, spaces or line breaks around the key
+    key = key.strip()
+    if "=" in key and key.split("=", 1)[0].strip().lower() in ("key", "uby_api_key"):
+        key = key.split("=", 1)[1]
+    key = "".join(key.split()).strip("\"'")
+    if key:
+        print(f"API key: {len(key)} characters")   # length only, never the key itself
     if not key:
         sys.exit("No API key - put it in topo_config.ini under [uby] key = ...")
     worksites = cfg.get("_worksites") or te.WORKSITES
