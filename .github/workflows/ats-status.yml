@@ -1,22 +1,56 @@
 name: SRL ATS status
 
+# How the timing works
+# - Every run checks the ATS, updates the page, then waits for the next 2-hour slot
+#   (07 min past every even UTC hour = 07 min past every odd hour in Melbourne summer time)
+#   and starts the next run itself. GitHub always starts these runs on time.
+# - GitHub's own timer (schedule) is only a backup: it does a check only if that
+#   chain has stopped (no run in the last 150 minutes), and restarts the chain.
+# - "Run workflow" by hand starts a fresh chain; the older chain sees it and stops.
+
 on:
   schedule:
-    - cron: "7 */2 * * *"   # every 2 hours (GitHub may start it a few minutes late)
-  workflow_dispatch:          # "Run workflow" button for a check on demand
+    - cron: "7 */2 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
   pages: write
   id-token: write
+  actions: write
 
-concurrency:
-  group: ats-status
-  cancel-in-progress: false
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
 
 jobs:
-  check:
+  gate:
     runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.g.outputs.run }}
+    steps:
+      - id: g
+        name: Decide whether to run
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          cutoff=$(date -u -d '-150 min' +%Y-%m-%dT%H:%M:%SZ)
+          recent=$(gh run list --workflow ats-status.yml --event workflow_dispatch --limit 20 \
+                   --json createdAt --jq "[.[] | select(.createdAt > \"$cutoff\")] | length")
+          if [ "$recent" -gt 0 ]; then
+            echo "Self-timer is running (last run within 150 min) - backup timer not needed."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No run in the last 150 min - backup timer takes over and restarts the chain."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  check:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ats-check
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -41,6 +75,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Log/ATS_Status_History.csv
           git commit -m "ATS check $(date -u +%Y-%m-%dT%H:%MZ)" || echo "nothing to commit"
+          git pull --rebase --quiet || true
           git push || echo "push skipped"
 
       - name: Prepare page
@@ -52,3 +87,25 @@ jobs:
           path: site
       - id: deploy
         uses: actions/deploy-pages@v4
+
+  next:
+    needs: [gate, check]
+    if: always() && needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Wait for the next 2-hour slot
+        run: |
+          now=$(date -u +%s)
+          t=$(( (now / 7200) * 7200 + 420 ))
+          while [ "$t" -le $((now + 600)) ]; do t=$((t + 7200)); done
+          echo "Next check at $(TZ=Australia/Melbourne date -d @$t '+%a %d %b %H:%M') Melbourne"
+          sleep $((t - now))
+      - name: Start the next check
+        run: |
+          me=$(gh run view "$GITHUB_RUN_ID" --json createdAt --jq .createdAt)
+          newer=$(gh run list --workflow ats-status.yml --event workflow_dispatch --limit 20 \
+                  --json createdAt --jq "[.[] | select(.createdAt > \"$me\")] | length")
+          if [ "$newer" -gt 0 ]; then echo "A newer run has taken over - this chain stops here."; exit 0; fi
+          gh workflow run ats-status.yml --ref main
+          echo "Next check started."
