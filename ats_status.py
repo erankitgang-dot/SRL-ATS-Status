@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""
+SRL ATS status - is each total station (toponode) still sending readings?
+
+Reads every toponode in the SRL split projects (SP7, SP7A, SP8, SP9, SP10, SP10A)
+through the TopoEverywhere API, finds its last reading, and writes a one-page
+dashboard:  ATS_Status_Dashboard.html  (next to this script).
+
+    OK    last reading less than  2 h ago
+    LATE  last reading  2 h - 6 h ago
+    DOWN  last reading more than 6 h ago, or nothing in the last 28 days
+
+Each ATS also shows a 24-hour strip (one cell per hour, filled when readings
+arrived) and how many prisms / reference prisms came in on the last cycle.
+
+Uses the same API client, key and project list as topo_export.py
+(topo_config.ini must sit in this folder).
+
+Usage
+    python ats_status.py              # run once and open the dashboard
+    python ats_status.py --every 30   # keep running, refresh every 30 minutes
+    python ats_status.py --no-open    # run once, don't open the browser
+    python ats_status.py --all        # also show the FTP feeds (*_PRISMS, *_SMP)
+
+The API key comes from the UBY_API_KEY environment variable or topo_config.ini.
+On GitHub Actions it is stored as the repository secret UBY_API_KEY.
+"""
+
+import argparse
+import csv
+import html
+import os
+import sys
+import time
+import webbrowser
+from datetime import datetime, timedelta, timezone
+
+import topo_export as te   # same folder: API client, config, project list
+
+# ----------------------------------------------------------------- settings
+LATE_AFTER_H = 2      # amber after this many hours without a reading
+DOWN_AFTER_H = 6      # red after this many hours
+LOOKBACK_WEEKS = 4    # how far back to search for a last reading when the last 24 h are empty
+CYCLE_GAP_MIN = 90    # prisms within this many minutes of the last reading count as "last cycle"
+
+HERE = te.HERE
+OUT_HTML = os.path.join(HERE, "ATS_Status_Dashboard.html")
+HISTORY_CSV = os.path.join(te.LOG_DIR, "ATS_Status_History.csv")
+
+
+def log(msg):
+    line = f"{datetime.now():%Y-%m-%d %H:%M:%S}  {msg}"
+    print(line, flush=True)
+    try:
+        with open(te.log_path("ats_status.log"), "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def is_feed(name):
+    """FTP feeds and manual survey sets, not a physical ATS."""
+    n = name.upper()
+    return n.endswith("_PRISMS") or n.endswith("_SMP")
+
+
+def collect_times(payload):
+    """-> {prism name: (latest Melbourne datetime, observationType)} and list of all times."""
+    per, all_times = {}, []
+
+    def add(name, t, otype):
+        d = te.parse_date(t)
+        if d is None:
+            return
+        all_times.append(d)
+        if name not in per or d > per[name][0]:
+            per[name] = (d, otype)
+
+    if isinstance(payload, dict) and isinstance(payload.get("targets"), list):
+        for tg in payload["targets"]:
+            if not isinstance(tg, dict):
+                continue
+            nm = str(tg.get("name", ""))
+            for v in tg.get("values") or []:
+                if isinstance(v, dict):
+                    add(nm, v.get("time"), str(v.get("observationType", "")).lower())
+        return per, all_times
+
+    # unknown shape: walk it and take any "time"/"date" field
+    def walk(o, nm=""):
+        if isinstance(o, dict):
+            nm = str(o.get("name", nm))
+            t = te.pick(o, ["time", "date", "datetime", "timestamp", "measuredate"])
+            if isinstance(t, (str, int, float)):
+                add(nm, t, str(o.get("observationType", "")).lower())
+            for v in o.values():
+                if isinstance(v, (list, dict)):
+                    walk(v, nm)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v, nm)
+    walk(payload)
+    return per, all_times
+
+
+def check_station(client, st, now_utc):
+    """Return a result dict for one toponode."""
+    res = {"ws": st["ws"], "name": st["name"], "id": st["id"], "last": None,
+           "hours": [0] * 24, "prisms_last": 0, "refs_last": 0, "prisms_24h": 0,
+           "refs_24h": 0, "prisms_def": len(st.get("prisms") or []), "error": ""}
+    try:
+        payload = client.readings(st["wsid"], st["id"], now_utc - timedelta(hours=24), now_utc)
+        per, times = collect_times(payload)
+        now_mel = now_utc.astimezone(te.MEL).replace(tzinfo=None)
+        for d in times:
+            h = int((now_mel - d).total_seconds() // 3600)
+            if 0 <= h < 24:
+                res["hours"][23 - h] += 1
+        if per:
+            last = max(v[0] for v in per.values())
+            res["last"] = last
+            cyc = [v for v in per.values() if (last - v[0]) <= timedelta(minutes=CYCLE_GAP_MIN)]
+            res["prisms_last"] = len(cyc)
+            res["refs_last"] = sum(1 for v in cyc if v[1] == "reference")
+            res["prisms_24h"] = len(per)
+            res["refs_24h"] = sum(1 for v in per.values() if v[1] == "reference")
+            return res
+        # nothing in 24 h: step back week by week to find the last reading
+        end = now_utc - timedelta(hours=24)
+        for _ in range(LOOKBACK_WEEKS):
+            start = end - te.MAX_WINDOW
+            per, _t = collect_times(client.readings(st["wsid"], st["id"], start, end))
+            if per:
+                res["last"] = max(v[0] for v in per.values())
+                break
+            end = start
+    except SystemExit:
+        raise
+    except Exception as e:
+        res["error"] = str(e)[:160]
+    return res
+
+
+def status_of(r, now_mel):
+    if r["error"]:
+        return "ERROR"
+    if r["last"] is None:
+        return "DOWN"
+    age_h = (now_mel - r["last"]).total_seconds() / 3600
+    if age_h >= DOWN_AFTER_H:
+        return "DOWN"
+    if age_h >= LATE_AFTER_H:
+        return "LATE"
+    return "OK"
+
+
+def age_text(r, now_mel):
+    if r["last"] is None:
+        return f"none in {LOOKBACK_WEEKS * 7 + 1} days"
+    s = int((now_mel - r["last"]).total_seconds())
+    if s < 3600:
+        return f"{max(s // 60, 0)} min"
+    if s < 48 * 3600:
+        return f"{s // 3600} h {s % 3600 // 60:02d} min"
+    return f"{s // 86400} days"
+
+
+# ----------------------------------------------------------------- HTML
+COLORS = {"OK": "#1f9d55", "LATE": "#e3a008", "DOWN": "#d64545", "ERROR": "#6b7280"}
+LABEL = {"OK": "Working", "LATE": "Late", "DOWN": "Not working", "ERROR": "Check failed"}
+
+
+def build_html(results, feeds, now_mel, refresh_min):
+    esc = html.escape
+    counts = {k: sum(1 for r in results if r["status"] == k) for k in COLORS}
+    order = {"DOWN": 0, "ERROR": 1, "LATE": 2, "OK": 3}
+    results = sorted(results, key=lambda r: (order[r["status"]], r["ws"], r["name"]))
+
+    def strip(hours):
+        top = max(hours) or 1
+        cells = []
+        for i, n in enumerate(hours):
+            hr = (now_mel - timedelta(hours=23 - i)).strftime("%H:00")
+            op = 0.25 + 0.75 * (n / top) if n else 0
+            bg = f"rgba(31,157,85,{op:.2f})" if n else "#eceff3"
+            cells.append(f'<i style="background:{bg}" title="{hr}: {n} readings"></i>')
+        return '<div class="strip">' + "".join(cells) + "</div>"
+
+    def row(r):
+        st = r["status"]
+        last = r["last"].strftime("%a %d %b %H:%M") if r["last"] else "-"
+        prisms = f'{r["prisms_last"]}' if r["last"] and r["prisms_last"] else "-"
+        refs = f'{r["refs_last"]}/{r["refs_24h"]}' if r["refs_24h"] else "-"
+        err = f'<div class="err">{esc(r["error"])}</div>' if r["error"] else ""
+        return (f'<tr><td><span class="pill" style="background:{COLORS[st]}">{LABEL[st]}</span></td>'
+                f'<td class="nm">{esc(r["name"])}{err}</td><td>{esc(r["ws"])}</td>'
+                f'<td>{last}</td><td class="age">{age_text(r, now_mel)}</td>'
+                f'<td>{strip(r["hours"])}</td><td class="n">{prisms}</td><td class="n">{refs}</td></tr>')
+
+    tiles = "".join(
+        f'<div class="tile" style="border-top:5px solid {COLORS[k]}"><b>{counts[k]}</b>'
+        f'<span>{LABEL[k]}</span></div>' for k in ("OK", "LATE", "DOWN") ) + (
+        f'<div class="tile" style="border-top:5px solid {COLORS["ERROR"]}"><b>{counts["ERROR"]}</b>'
+        f'<span>{LABEL["ERROR"]}</span></div>' if counts["ERROR"] else "")
+
+    head = ("<tr><th>Status</th><th>ATS</th><th>Project</th><th>Last reading (Melb)</th>"
+            "<th>Age</th><th>Readings per hour, last 24 h &rarr; now</th>"
+            "<th>Prisms last cycle</th><th>Refs last cycle / 24 h</th></tr>")
+    feed_html = ""
+    if feeds:
+        feed_html = ("<h2>FTP feeds</h2><table>" + head + "".join(row(r) for r in feeds) + "</table>")
+    meta = f'<meta http-equiv="refresh" content="{refresh_min * 60}">' if refresh_min else ""
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{meta}
+<title>SRL ATS status</title><style>
+body{{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#1f2937;background:#f7f8fa}}
+h1{{font-size:20px;margin:0}} h2{{font-size:15px;margin:28px 0 8px;color:#4b5563}}
+.sub{{color:#6b7280;font-size:13px;margin:4px 0 18px}}
+.tiles{{display:flex;gap:12px;margin-bottom:18px}}
+.tile{{background:#fff;border-radius:8px;padding:12px 20px;min-width:110px;box-shadow:0 1px 2px #0001}}
+.tile b{{display:block;font-size:28px}} .tile span{{color:#6b7280;font-size:13px}}
+table{{border-collapse:collapse;background:#fff;width:100%;box-shadow:0 1px 2px #0001;border-radius:8px}}
+th{{text-align:left;font-size:12px;color:#6b7280;font-weight:600;padding:8px 10px;border-bottom:1px solid #e5e7eb}}
+td{{padding:8px 10px;border-bottom:1px solid #f0f1f3;font-size:13px;white-space:nowrap}}
+td.nm{{font-weight:600}} td.n{{text-align:center}} td.age{{font-variant-numeric:tabular-nums}}
+.pill{{color:#fff;border-radius:10px;padding:2px 10px;font-size:12px;font-weight:600}}
+.strip{{display:flex;gap:2px}} .strip i{{display:block;width:9px;height:18px;border-radius:2px}}
+.err{{color:#d64545;font-weight:400;font-size:11px;white-space:normal}}
+table{{display:block;overflow-x:auto}} .tiles{{flex-wrap:wrap}}
+.foot{{color:#9ca3af;font-size:12px;margin-top:14px}}
+</style></head><body>
+<h1>SRL ATS status</h1>
+<div class="sub">Checked {now_mel:%a %d %b %Y %H:%M} (Melbourne) &middot; Working = reading in last {LATE_AFTER_H} h &middot; Late = {LATE_AFTER_H}&ndash;{DOWN_AFTER_H} h &middot; Not working = over {DOWN_AFTER_H} h</div>
+<div class="tiles">{tiles}</div>
+<table>{head}{"".join(row(r) for r in results)}</table>
+{feed_html}
+<div class="foot">Source: TopoEverywhere API (SP7, SP7A, SP8, SP9, SP10, SP10A). Decommissioned and disabled toponodes are left out.{" Page reloads every " + str(refresh_min) + " min." if refresh_min else ""}</div>
+</body></html>"""
+
+
+# ----------------------------------------------------------------- run
+def run_once(client, worksites, names, show_feeds, refresh_min):
+    now_utc = datetime.now(timezone.utc)
+    now_mel = now_utc.astimezone(te.MEL).replace(tzinfo=None, microsecond=0)
+    stations = []
+    for wname, wid in worksites.items():
+        try:
+            found, _raw = client.stations(wid)
+        except RuntimeError as err:
+            log(f"{wname}: could not read toponodes ({str(err)[:120]})")
+            continue
+        for st in found or []:
+            st["ws"], st["wsid"] = wname, wid
+            if st["name"] == st["id"] and st["id"].lower() in names:
+                st["name"] = names[st["id"].lower()]
+            if st.get("status", "").lower() == "disabled" or st["id"].lower() in te.DECOMMISSIONED:
+                continue
+            if "decommissioned" in st["name"].lower() or "disabled" in st["name"].lower():
+                continue
+            if is_feed(st["name"]) and not show_feeds:
+                continue
+            stations.append(st)
+    if not stations:
+        log("No toponodes found - run  python topo_export.py --list --debug  to check the API.")
+        return
+
+    results = []
+    for st in stations:
+        r = check_station(client, st, now_utc)
+        r["status"] = status_of(r, now_mel)
+        results.append(r)
+        log(f"{r['ws']:<6} {r['name']:<22} {r['status']:<5} last "
+            f"{r['last']:%Y-%m-%d %H:%M}" if r["last"] else
+            f"{r['ws']:<6} {r['name']:<22} {r['status']:<5} no reading {r['error']}")
+
+    ats = [r for r in results if not is_feed(r["name"])]
+    feeds = [r for r in results if is_feed(r["name"])]
+    with open(OUT_HTML, "w", encoding="utf-8") as f:
+        f.write(build_html(ats, feeds, now_mel, refresh_min))
+
+    new = not os.path.isfile(HISTORY_CSV)
+    with open(HISTORY_CSV, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["Checked (Melbourne)", "Project", "ATS", "Status", "Last reading",
+                        "Prisms last cycle", "Refs last cycle"])
+        for r in results:
+            w.writerow([f"{now_mel:%Y-%m-%d %H:%M}", r["ws"], r["name"], r["status"],
+                        f"{r['last']:%Y-%m-%d %H:%M}" if r["last"] else "",
+                        r["prisms_last"], r["refs_last"]])
+    bad = [r["name"] for r in ats if r["status"] != "OK"]
+    log(f"Dashboard written: {OUT_HTML}  ({len(ats) - len(bad)}/{len(ats)} ATS working"
+        + (f"; check {', '.join(bad)}" if bad else "") + ")")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="SRL ATS last-reading status dashboard")
+    ap.add_argument("--every", type=int, default=0, metavar="MIN",
+                    help="keep running and refresh every MIN minutes")
+    ap.add_argument("--all", action="store_true", help="also show the FTP feeds (*_PRISMS, *_SMP)")
+    ap.add_argument("--no-open", action="store_true", help="don't open the dashboard in the browser")
+    ap.add_argument("--refresh", type=int, default=0, metavar="MIN",
+                    help="make the page reload itself every MIN minutes (default: same as --every)")
+    a = ap.parse_args()
+
+    cfg = te.load_config()
+    key = os.environ.get("UBY_API_KEY") or cfg.get("key")
+    if not key:
+        sys.exit("No API key - put it in topo_config.ini under [uby] key = ...")
+    worksites = cfg.get("_worksites") or te.WORKSITES
+    names = {**{k.lower(): v for k, v in te.KNOWN_TOPONODES.items()}, **cfg.get("_names", {})}
+    client = te.TopoClient(key)   # no disk cache: we always want the latest data
+
+    opened = a.no_open
+    while True:
+        try:
+            run_once(client, worksites, names, a.all, a.refresh or a.every)
+        except Exception as e:
+            log(f"Run failed: {e}")
+        if not opened and os.path.isfile(OUT_HTML):
+            webbrowser.open("file:///" + OUT_HTML.replace("\\", "/"))
+            opened = True
+        if not a.every:
+            break
+        log(f"Next check in {a.every} min (Ctrl+C to stop).")
+        time.sleep(a.every * 60)
+
+
+if __name__ == "__main__":
+    main()
