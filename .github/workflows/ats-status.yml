@@ -53,7 +53,7 @@ jobs:
       cancel-in-progress: false
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url || steps.deploy3.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -85,7 +85,26 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
+      # Publish the page. GitHub sometimes can't find the uploaded page straight away,
+      # so try up to 3 times. Only a third failure marks the run as failed.
       - id: deploy
+        name: Publish page
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+      - name: Wait 1 min before 2nd try
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 60
+      - id: deploy2
+        name: Publish page (2nd try)
+        if: steps.deploy.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+      - name: Wait 3 min before 3rd try
+        if: steps.deploy2.outcome == 'failure'
+        run: sleep 180
+      - id: deploy3
+        name: Publish page (3rd try)
+        if: steps.deploy2.outcome == 'failure'
         uses: actions/deploy-pages@v4
 
   next:

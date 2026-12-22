@@ -26,6 +26,7 @@ is still sending readings, built 21 Dec 2026.
   Each run's `next` job waits for the next slot and dispatches the next run (GitHub's own schedule was
   unreliable). The `schedule` trigger is only a backup that runs if no run happened in the last 150 min.
   A manual "Run workflow" starts a new chain and the older chain stops itself.
+- Publishing the page is tried up to 3 times (waits 1 min, then 3 min).
 - Ankit's Claude Code clone of this repo: C:\Users\AnkitGANGWAR\Downloads\Claude Code\UBY\SRLD ATS Status
   (opened with Downloads\Claude Code\open_in_claude_code.bat).
 - Keep the repo public: the waiting job runs ~24 h a day, free only for public repos.
