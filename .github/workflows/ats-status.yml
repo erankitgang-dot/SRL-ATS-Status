@@ -73,7 +73,7 @@ jobs:
         run: |
           git config user.name "ats-status-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Log/ATS_Status_History.csv
+          git add Log/ATS_Status_History.csv Log/ATS_References.csv
           git commit -m "ATS check $(date -u +%Y-%m-%dT%H:%MZ)" || echo "nothing to commit"
           git pull --rebase --quiet || true
           git push || echo "push skipped"

@@ -11,7 +11,9 @@ is still sending readings, built 21 Dec 2026.
 - Status per ATS from the age of its newest reading: Working < 2 h, Late 2-6 h, Not working > 6 h
   (or nothing in 4 weeks).
 - Columns: last reading (Melbourne), age, 24-hour readings strip, prisms in last cycle, references in last
-  cycle "X of Y" (Y = all reference prisms seen in the last 7 days, the API's max window) plus the names missed.
+  cycle "X of Y" (Y = every reference in `Log/ATS_References.csv` with Count = yes) plus the names missed.
+  The API returns 7 days at most, so that file remembers references that have stopped; new ones are added
+  automatically. To retire a reference, set its Count to `no`.
   "Last cycle" = readings within 90 min of the newest one.
 - FTP feeds (`*_PRISMS`, `*_SMP`), disabled and decommissioned toponodes are hidden (`--all` shows feeds).
 - Every check appends to `Log/ATS_Status_History.csv` (logs always go in the `Log` subfolder).

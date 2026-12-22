@@ -47,6 +47,7 @@ OVERDUE_MIN = 150     # page warns when the workflow has not run for this long (
 HERE = te.HERE
 OUT_HTML = os.path.join(HERE, "ATS_Status_Dashboard.html")
 HISTORY_CSV = os.path.join(te.LOG_DIR, "ATS_Status_History.csv")
+REFS_CSV = os.path.join(te.LOG_DIR, "ATS_References.csv")   # every reference ever seen, per ATS
 
 
 def log(msg):
@@ -108,7 +109,7 @@ def check_station(client, st, now_utc):
     """Return a result dict for one toponode."""
     res = {"ws": st["ws"], "name": st["name"], "id": st["id"], "last": None,
            "hours": [0] * 24, "prisms_last": 0, "refs_last": 0, "refs_total": 0,
-           "refs_missing": [], "error": ""}
+           "refs_missing": [], "ref_times": {}, "error": ""}
     try:
         # one call for the last 7 days (the API maximum): gives the full list of
         # references this ATS measures, the last reading and the 24 h strip
@@ -130,6 +131,7 @@ def check_station(client, st, now_utc):
             res["refs_total"] = len(refs)
             res["refs_last"] = len(in_cycle)
             res["refs_missing"] = sorted(refs - in_cycle)
+            res["ref_times"] = {n: per[n][0] for n in refs}
             return res
         # nothing in 7 days: step back week by week to find the last reading
         end = now_utc - te.MAX_WINDOW
@@ -145,6 +147,47 @@ def check_station(client, st, now_utc):
     except Exception as e:
         res["error"] = str(e)[:160]
     return res
+
+
+def load_refs():
+    """-> {(ATS, reference): {"last": datetime or None, "count": bool}} from REFS_CSV."""
+    known = {}
+    if os.path.isfile(REFS_CSV):
+        with open(REFS_CSV, newline="", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                try:
+                    last = datetime.strptime(row["Last reading"], "%Y-%m-%d %H:%M")
+                except ValueError:
+                    last = None
+                known[row["ATS"], row["Reference"]] = {
+                    "last": last, "count": row["Count"].strip().lower() != "no"}
+    return known
+
+
+def save_refs(known):
+    with open(REFS_CSV, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["ATS", "Reference", "Last reading", "Count"])
+        for (ats, ref), k in sorted(known.items()):
+            w.writerow([ats, ref, f"{k['last']:%Y-%m-%d %H:%M}" if k["last"] else "",
+                        "yes" if k["count"] else "no"])
+
+
+def apply_known_refs(r, known):
+    """The API only returns 7 days, so a reference that stops reading would vanish from the
+    count. Remember every reference and keep counting it until its Count is set to "no"."""
+    for ref, last in r["ref_times"].items():
+        known.setdefault((r["name"], ref), {"last": None, "count": True})["last"] = last
+    if not r["ref_times"]:      # nothing in 7 days, or the check failed: no reference count
+        return
+    mine = {ref: k for (ats, ref), k in known.items() if ats == r["name"] and k["count"]}
+    in_cycle = set(r["ref_times"]) - set(r["refs_missing"])
+    r["refs_total"] = len(mine)
+    r["refs_last"] = len(in_cycle & set(mine))
+    r["refs_missing"] = sorted(set(mine) - in_cycle)
+    # references with nothing in the last 7 days also show the date of their last reading
+    r["refs_since"] = {ref: mine[ref]["last"] for ref in r["refs_missing"]
+                       if ref not in r["ref_times"] and mine[ref]["last"]}
 
 
 def status_of(r, now_mel):
@@ -201,7 +244,10 @@ def build_html(results, feeds, now_utc, now_mel, refresh_min):
             refs = (f'<b style="color:{COLORS["OK"] if ok else COLORS["DOWN"]}">{r["refs_last"]}</b>'
                     f' of {r["refs_total"]}')
             if r["refs_missing"] and r["last"]:
-                refs += f'<div class="miss">missed: {esc(", ".join(r["refs_missing"]))}</div>'
+                since = r.get("refs_since", {})
+                names = [n + (f" (since {since[n].day} {since[n]:%b})" if n in since else "")
+                         for n in r["refs_missing"]]
+                refs += f'<div class="miss">missed: {esc(", ".join(names))}</div>'
         else:
             refs = "-"
         err = f'<div class="err">{esc(r["error"])}</div>' if r["error"] else ""
@@ -249,7 +295,7 @@ table{{display:block;overflow-x:auto}} .tiles{{flex-wrap:wrap}}
 <div class="tiles">{tiles}</div>
 <table>{head}{"".join(row(r) for r in results)}</table>
 {feed_html}
-<div class="foot">References: all reference prisms the ATS measured in the last 7 days; the number in colour is how many came in on its latest round. Source: TopoEverywhere API (SP7, SP7A, SP8, SP9, SP10, SP10A). Decommissioned and disabled toponodes are left out.{" Page reloads every " + str(refresh_min) + " min." if refresh_min else ""}</div>
+<div class="foot">References: all reference prisms known for the ATS; the number in colour is how many came in on its latest round. Source: TopoEverywhere API (SP7, SP7A, SP8, SP9, SP10, SP10A). Decommissioned and disabled toponodes are left out.{" Page reloads every " + str(refresh_min) + " min." if refresh_min else ""}</div>
 <script>
 // age of the last run, worked out in the browser so it stays right if the workflow stops
 function ago(){{
@@ -291,21 +337,24 @@ def run_once(client, worksites, names, show_feeds, refresh_min):
         return
 
     results = []
+    known = load_refs()
     for st in stations:
         r = check_station(client, st, now_utc)
+        apply_known_refs(r, known)
         r["status"] = status_of(r, now_mel)
         results.append(r)
         log(f"{r['ws']:<6} {r['name']:<22} {r['status']:<5} last "
             f"{r['last']:%Y-%m-%d %H:%M}" if r["last"] else
             f"{r['ws']:<6} {r['name']:<22} {r['status']:<5} no reading {r['error']}")
 
+    save_refs(known)
     ats = [r for r in results if not is_feed(r["name"])]
     feeds = [r for r in results if is_feed(r["name"])]
     with open(OUT_HTML, "w", encoding="utf-8") as f:
         f.write(build_html(ats, feeds, now_utc, now_mel, refresh_min))
 
     header = ["Checked (Melbourne)", "Project", "ATS", "Status", "Last reading",
-              "Prisms last cycle", "Refs last cycle", "Refs total (7 days)", "Refs missed"]
+              "Prisms last cycle", "Refs last cycle", "Refs total", "Refs missed"]
     if os.path.isfile(HISTORY_CSV):   # older file with fewer columns: bring its header up to date
         with open(HISTORY_CSV, newline="", encoding="utf-8") as f:
             old = list(csv.reader(f))
@@ -316,8 +365,7 @@ def run_once(client, worksites, names, show_feeds, refresh_min):
     with open(HISTORY_CSV, "a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if new:
-            w.writerow(["Checked (Melbourne)", "Project", "ATS", "Status", "Last reading",
-                        "Prisms last cycle", "Refs last cycle", "Refs total (7 days)", "Refs missed"])
+            w.writerow(header)
         for r in results:
             w.writerow([f"{now_mel:%Y-%m-%d %H:%M}", r["ws"], r["name"], r["status"],
                         f"{r['last']:%Y-%m-%d %H:%M}" if r["last"] else "",
