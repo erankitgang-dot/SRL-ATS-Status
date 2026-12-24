@@ -16,6 +16,8 @@ is still sending readings, built 21 Dec 2026.
   automatically. To retire a reference, set its Count to `no`.
   "Last cycle" = readings within 90 min of the newest one.
 - FTP feeds (`*_PRISMS`, `*_SMP`), disabled and decommissioned toponodes are hidden (`--all` shows feeds).
+- Teams alert: one message per outage once an ATS has no reading for more than 3 h (`ALERT_AFTER_H`). Sent alerts
+  are remembered in `Log/ATS_Alerts.csv`. Needs repository secret `TEAMS_WEBHOOK_URL`; without it nothing is sent.
 - Every check appends to `Log/ATS_Status_History.csv` (logs always go in the `Log` subfolder).
 
 ## Where it runs
@@ -40,5 +42,4 @@ is still sending readings, built 21 Dec 2026.
 - SPT1-3015 control prisms MONCNT06, 13, 14 and 19 are sometimes blocked by passing trains.
 
 ## Ideas not done yet
-- Email or Teams alert when an ATS turns "Not working".
 - Mark an ATS "Late" when references drop out, not only when all readings stop.

@@ -67,6 +67,7 @@ jobs:
       - name: Check every ATS
         env:
           UBY_API_KEY: ${{ secrets.UBY_API_KEY }}
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}   # not set = no Teams alerts
         run: python ats_status.py --no-open --refresh 30
 
       - name: Keep the history file
@@ -74,6 +75,7 @@ jobs:
           git config user.name "ats-status-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Log/ATS_Status_History.csv Log/ATS_References.csv
+          if [ -f Log/ATS_Alerts.csv ]; then git add Log/ATS_Alerts.csv; fi
           git commit -m "ATS check $(date -u +%Y-%m-%dT%H:%MZ)" || echo "nothing to commit"
           git pull --rebase --quiet || true
           git push || echo "push skipped"

@@ -24,6 +24,9 @@ Usage
 
 The API key comes from the UBY_API_KEY environment variable or topo_config.ini.
 On GitHub Actions it is stored as the repository secret UBY_API_KEY.
+
+Teams alert: when the TEAMS_WEBHOOK_URL environment variable is set, one message is
+sent per outage once an ATS has had no reading for more than 3 h. Not set = no alerts.
 """
 
 import argparse
@@ -35,11 +38,14 @@ import time
 import webbrowser
 from datetime import datetime, timedelta, timezone
 
+import requests
+
 import topo_export as te   # same folder: API client, config, project list
 
 # ----------------------------------------------------------------- settings
 LATE_AFTER_H = 2      # amber after this many hours without a reading
 DOWN_AFTER_H = 6      # red after this many hours
+ALERT_AFTER_H = 3     # Teams message after this many hours without a reading
 LOOKBACK_WEEKS = 4    # how far back to search for a last reading when the last 7 days are empty
 CYCLE_GAP_MIN = 90    # prisms within this many minutes of the last reading count as "last cycle"
 OVERDUE_MIN = 150     # page warns when the workflow has not run for this long (it runs every 2 h)
@@ -47,6 +53,8 @@ OVERDUE_MIN = 150     # page warns when the workflow has not run for this long (
 HERE = te.HERE
 OUT_HTML = os.path.join(HERE, "ATS_Status_Dashboard.html")
 HISTORY_CSV = os.path.join(te.LOG_DIR, "ATS_Status_History.csv")
+ALERTS_CSV = os.path.join(te.LOG_DIR, "ATS_Alerts.csv")     # Teams alerts already sent
+PAGE_URL = "https://erankitgang-dot.github.io/SRL-ATS-Status/"
 REFS_CSV = os.path.join(te.LOG_DIR, "ATS_References.csv")   # every reference ever seen, per ATS
 
 
@@ -214,6 +222,62 @@ def age_text(r, now_mel):
     return f"{s // 86400} days"
 
 
+# ----------------------------------------------------------------- Teams alert
+def teams_card(down, now_mel):
+    """Message in the format a Teams "webhook request" workflow expects."""
+    body = [{"type": "TextBlock", "size": "Medium", "weight": "Bolder", "color": "Attention",
+             "wrap": True, "text": f"SRL ATS: no readings for more than {ALERT_AFTER_H} hours"}]
+    for r in down:
+        last = f"{r['last']:%a %d %b %H:%M}" if r["last"] else "-"
+        body.append({"type": "FactSet", "facts": [
+            {"title": "ATS", "value": f"{r['name']} ({r['ws']})"},
+            {"title": "Last reading", "value": f"{last} (Melbourne)"},
+            {"title": "Age", "value": age_text(r, now_mel)}]})
+    return {"type": "message", "attachments": [{
+        "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None,
+        "content": {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "type": "AdaptiveCard", "version": "1.4", "body": body,
+                    "actions": [{"type": "Action.OpenUrl", "title": "Open dashboard",
+                                 "url": PAGE_URL}]}}]}
+
+
+def send_alerts(ats, now_mel):
+    """One Teams message per outage. An outage is known by its last reading, so the same
+    one is not sent again; if sending fails it is not recorded and the next check retries."""
+    url = os.environ.get("TEAMS_WEBHOOK_URL", "").strip()
+    if not url:
+        return
+    sent = set()
+    if os.path.isfile(ALERTS_CSV):
+        with open(ALERTS_CSV, newline="", encoding="utf-8-sig") as f:
+            sent = {(row["ATS"], row["Last reading"]) for row in csv.DictReader(f)}
+
+    def outage(r):
+        return r["name"], f"{r['last']:%Y-%m-%d %H:%M}" if r["last"] else ""
+
+    down = [r for r in ats if not r["error"] and outage(r) not in sent and
+            (r["last"] is None or now_mel - r["last"] > timedelta(hours=ALERT_AFTER_H))]
+    if not down:
+        return
+    names = ", ".join(r["name"] for r in down)
+    try:
+        code = requests.post(url, json=teams_card(down, now_mel), timeout=30).status_code
+    except requests.RequestException as e:
+        log(f"Teams alert NOT sent for {names}: {type(e).__name__}")   # never log the URL
+        return
+    if not 200 <= code < 300:
+        log(f"Teams alert NOT sent for {names}: HTTP {code}")
+        return
+    new = not os.path.isfile(ALERTS_CSV)
+    with open(ALERTS_CSV, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["Sent (Melbourne)", "ATS", "Last reading"])
+        for r in down:
+            w.writerow([f"{now_mel:%Y-%m-%d %H:%M}", *outage(r)])
+    log(f"Teams alert sent for {names}")
+
+
 # ----------------------------------------------------------------- HTML
 COLORS = {"OK": "#1f9d55", "LATE": "#e3a008", "DOWN": "#d64545", "ERROR": "#6b7280"}
 LABEL = {"OK": "Working", "LATE": "Late", "DOWN": "Not working", "ERROR": "Check failed"}
@@ -374,6 +438,7 @@ def run_once(client, worksites, names, show_feeds, refresh_min):
     bad = [r["name"] for r in ats if r["status"] != "OK"]
     log(f"Dashboard written: {OUT_HTML}  ({len(ats) - len(bad)}/{len(ats)} ATS working"
         + (f"; check {', '.join(bad)}" if bad else "") + ")")
+    send_alerts(ats, now_mel)
 
 
 def main():
